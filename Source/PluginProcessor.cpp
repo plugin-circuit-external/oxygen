@@ -10,7 +10,9 @@
 #include "Modules/UnlimiterModule.h"
 #include "RackParameter.h"
 #include "PluginProcessor.h"
-#include "PluginEditor.h"
+#if ! OXYGEN_HEADLESS
+ #include "PluginEditor.h"
+#endif
 #include "Modules/GainModule.h"
 #include "Modules/EqualizerModule.h"
 #include "Modules/DynamicEqModule.h"
@@ -140,7 +142,8 @@ OxygenAudioProcessor::~OxygenAudioProcessor()
 {
     cancelPendingUpdate();
     cancelAssistantAnalysis();
-    assistantJobs.removeAllJobs(true, -1);
+    if (assistantJobs != nullptr)
+        assistantJobs->removeAllJobs(true, -1);
 }
 
 const juce::String OxygenAudioProcessor::getName() const
@@ -234,23 +237,49 @@ void OxygenAudioProcessor::prepareToPlay (double sampleRate, int samplesPerBlock
     hostWet.setCurrentAndTargetValue(1.0);
     rackPrepared = true;
 
-    {
-        const juce::SpinLock::ScopedLockType historyLock(assistantHistoryLock);
-        assistantHistorySampleRate = sampleRate;
-        assistantHistoryChannels = juce::jlimit(1, 2, getMainBusNumInputChannels());
-        assistantHistoryCapacity = juce::jmax(4096, juce::roundToInt(assistantHistorySampleRate * assistantAnalysisWindowSeconds));
-        assistantHistoryBuffer.setSize(assistantHistoryChannels, assistantHistoryCapacity);
-        assistantHistoryBuffer.clear();
-        assistantHistoryWritePosition = 0;
-        assistantHistoryNumValidSamples = 0;
-        assistantSignalFramesLeft = 0;
-    }
+    prepareAssistantHistory(sampleRate);
 
     inputAudioBufferQueue.clear();
     outputAudioBufferQueue.clear();
     
     updateGraphConnections();
     renderOrder = requestedOrder;
+}
+
+void OxygenAudioProcessor::prepareAssistantHistory(double sampleRate)
+{
+    const juce::SpinLock::ScopedLockType historyLock(assistantHistoryLock);
+    assistantHistorySampleRate = sampleRate;
+    assistantHistoryChannels = juce::jlimit(1, 2, getMainBusNumInputChannels());
+    assistantHistoryCapacity = juce::jmax(4096, juce::roundToInt(assistantHistorySampleRate * assistantAnalysisWindowSeconds));
+    assistantHistoryBuffer.setSize(assistantHistoryChannels, assistantHistoryCapacity);
+    assistantHistoryBuffer.clear();
+    assistantHistoryWritePosition = 0;
+    assistantHistoryNumValidSamples = 0;
+    assistantSignalFramesLeft = 0;
+}
+
+void OxygenAudioProcessor::showProcessedAudio(double sampleRate, const juce::AudioBuffer<float>& input,
+                                              const juce::AudioBuffer<float>& output)
+{
+    if (! juce::exactlyEqual(sampleRate, getSampleRate()))
+    {
+        setRateAndBufferSizeDetails(sampleRate, output.getNumSamples());
+        prepareAssistantHistory(sampleRate);
+    }
+    writeAssistantHistory(assistantHistoryBuffer, assistantHistoryLock, assistantHistoryWritePosition,
+                          assistantHistoryNumValidSamples, assistantSignalFramesLeft, input,
+                          juce::jmax(getChannelMagnitude(input, 0), getChannelMagnitude(input, 1)), assistantCaptureGate);
+    inputAudioBufferQueue.push(input);
+    outputAudioBufferQueue.push(output);
+}
+
+void OxygenAudioProcessor::showLevels(float inL, float inR, float outL, float outR)
+{
+    inputLevelL.store(inL);
+    inputLevelR.store(inR);
+    outputLevelL.store(outL);
+    outputLevelR.store(outR);
 }
 
 void OxygenAudioProcessor::releaseResources()
@@ -637,7 +666,20 @@ void OxygenAudioProcessor::cancelAssistantAnalysis()
         assistantCancellation->store(true, std::memory_order_relaxed);
     // Remove queued work without blocking the message thread. Running analysis
     // observes the same token at bounded checkpoints and unwinds normally.
-    assistantJobs.removeAllJobs(true, 0);
+    if (assistantJobs != nullptr)
+        assistantJobs->removeAllJobs(true, 0);
+}
+
+void OxygenAudioProcessor::runAssistantJob(std::function<void()> job)
+{
+   #if JUCE_WASM
+    // Without threads. Leaves the time to draw the window that says it is working.
+    juce::Timer::callAfterDelay(100, std::move(job));
+   #else
+    if (assistantJobs == nullptr)
+        assistantJobs = std::make_unique<juce::ThreadPool>(1);
+    assistantJobs->addJob(std::move(job));
+   #endif
 }
 
 void OxygenAudioProcessor::createAssistantSuggestionAsync(bool reference, AssistantCallback callback,
@@ -646,7 +688,7 @@ void OxygenAudioProcessor::createAssistantSuggestionAsync(bool reference, Assist
     cancelAssistantAnalysis();
     auto cancelled = std::make_shared<std::atomic<bool>>(false);
     assistantCancellation = cancelled;
-    assistantJobs.addJob([this, reference, context, callback = std::move(callback), cancelled]
+    runAssistantJob([this, reference, context, callback = std::move(callback), cancelled]
     {
         const oxygen::InferenceEngine::CancellationCheck shouldCancel = [cancelled]
         {
@@ -780,8 +822,9 @@ void OxygenAudioProcessor::loadReferenceAudioFileAsync(const juce::File& file, R
     cancelAssistantAnalysis();
     auto cancelled = beginReferenceLoad();
     assistantCancellation = cancelled;
-    assistantJobs.addJob([this, file, callback = std::move(callback), cancelled]
+    runAssistantJob([this, file, callback = std::move(callback), cancelled]
     {
+        if (cancelled->load()) return;
         juce::String error;
         bool ok = false;
         try { ok = readAndStoreReference(file, cancelled, error); }
@@ -885,7 +928,7 @@ bool OxygenAudioProcessor::hasEditor() const
 
 juce::AudioProcessorEditor* OxygenAudioProcessor::createEditor()
 {
-    return new OxygenAudioProcessorEditor (*this);
+    return OXYGEN_NEW_EDITOR(OxygenAudioProcessorEditor (*this));
 }
 
 void OxygenAudioProcessor::getStateInformation (juce::MemoryBlock& destData)
@@ -998,6 +1041,12 @@ juce::StringArray OxygenAudioProcessor::getCurrentModuleOrder() const
     }
 
     return order;
+}
+
+void OxygenAudioProcessor::setModuleOrder(const juce::StringArray& names)
+{
+    const juce::ScopedLock lock(topologyLock);
+    applyModuleOrder(names, false);
 }
 
 void OxygenAudioProcessor::applyModuleOrder(const juce::StringArray& savedOrder, bool restoreDefaults)

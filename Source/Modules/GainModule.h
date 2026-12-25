@@ -33,7 +33,7 @@ namespace oxygen
             smoothedGain.setCurrentAndTargetValue(bypassParam->get() ? 1.0f : gainParam->get());
         }
         bool hasEditor() const override { return true; }
-        juce::AudioProcessorEditor* createEditor() override { return new juce::GenericAudioProcessorEditor(*this); }
+        juce::AudioProcessorEditor* createEditor() override { return OXYGEN_NEW_EDITOR(juce::GenericAudioProcessorEditor(*this)); }
         void releaseResources() override {}
 
         void processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer&) override

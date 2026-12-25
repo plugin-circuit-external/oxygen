@@ -2,6 +2,13 @@
 
 #include <JuceHeader.h>
 
+// A build without the editors (OXYGEN_HEADLESS) creates none, and so links no GUI code.
+#if OXYGEN_HEADLESS
+ #define OXYGEN_NEW_EDITOR(...) nullptr
+#else
+ #define OXYGEN_NEW_EDITOR(...) new __VA_ARGS__
+#endif
+
 namespace oxygen
 {
 

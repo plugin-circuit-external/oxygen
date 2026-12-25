@@ -16,7 +16,7 @@ namespace oxygen
         }
 
         bool hasEditor() const override { return true; }
-        juce::AudioProcessorEditor* createEditor() override { return new juce::GenericAudioProcessorEditor(*this); }
+        juce::AudioProcessorEditor* createEditor() override { return OXYGEN_NEW_EDITOR(juce::GenericAudioProcessorEditor(*this)); }
         juce::RangedAudioParameter* getBypassParameter() const override { return apvts.getParameter("Bypass"); }
         bool isBypassed() const noexcept { return bypass.load(std::memory_order_relaxed) >= 0.5f; }
 

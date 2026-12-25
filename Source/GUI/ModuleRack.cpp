@@ -63,7 +63,7 @@ void ModuleRack::updateModuleList()
             if (processor->hasEditor())
             {
                 auto* wrapper = new oxygen::ModuleWrapper(name,
-                                                          std::unique_ptr<juce::AudioProcessorEditor>(processor->createEditor()),
+                                                          std::unique_ptr<juce::AudioProcessorEditor>(static_cast<oxygen::MasteringModule*>(processor)->createEditor()),
                                                           bypassParam,
                                                           processor);
                 if (name == insertedName)

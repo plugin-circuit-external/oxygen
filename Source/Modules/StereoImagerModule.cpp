@@ -208,7 +208,7 @@ namespace oxygen
 
     juce::AudioProcessorEditor* StereoImagerModule::createEditor()
     {
-        return new StereoImagerEditor(*this, apvts);
+        return OXYGEN_NEW_EDITOR(StereoImagerEditor(*this, apvts));
     }
 
 }

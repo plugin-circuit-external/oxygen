@@ -585,5 +585,5 @@ namespace oxygen
 
     void ExciterModule::reset() { engine->reset(isBypassed()); }
     void ExciterModule::processBlock(juce::AudioBuffer<float>& audio, juce::MidiBuffer&) { engine->process(audio, isBypassed()); }
-    juce::AudioProcessorEditor* ExciterModule::createEditor() { return new ExciterEditor(*this); }
+    juce::AudioProcessorEditor* ExciterModule::createEditor() { return OXYGEN_NEW_EDITOR(ExciterEditor(*this)); }
 }

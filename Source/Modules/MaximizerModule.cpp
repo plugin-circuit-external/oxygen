@@ -429,7 +429,7 @@ namespace oxygen
 
     juce::AudioProcessorEditor* MaximizerModule::createEditor()
     {
-        return new MaximizerEditor(*this, apvts);
+        return OXYGEN_NEW_EDITOR(MaximizerEditor(*this, apvts));
     }
 
 }

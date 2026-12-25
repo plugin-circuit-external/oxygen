@@ -213,6 +213,6 @@ namespace oxygen
 
     juce::AudioProcessorEditor* DynamicEqModule::createEditor()
     {
-        return new DynamicEqEditor(*this, apvts);
+        return OXYGEN_NEW_EDITOR(DynamicEqEditor(*this, apvts));
     }
 }

@@ -130,6 +130,13 @@ public:
     static constexpr double assistantAnalysisWindowSeconds = 60.0;
     void setGraphChangedCallback(std::function<void()> callback);
 
+    juce::StringArray getCurrentModuleOrder() const;
+    void setModuleOrder(const juce::StringArray& names);
+
+    // For an instance that only carries the editor of another one: what that one has processed.
+    void showProcessedAudio(double sampleRate, const juce::AudioBuffer<float>& input, const juce::AudioBuffer<float>& output);
+    void showLevels(float inL, float inR, float outL, float outR);
+
 private:
     RackNodes moduleNodes, registeredNodes;
     mutable juce::CriticalSection topologyLock;
@@ -164,12 +171,13 @@ private:
     ReferenceRequest beginReferenceLoad();
     bool readAndStoreReference(const juce::File&, const ReferenceRequest&, juce::String& error);
     std::function<void()> graphChangedCallback;
-    juce::ThreadPool assistantJobs { 1 };
+    std::unique_ptr<juce::ThreadPool> assistantJobs; // made for the first job
+    void runAssistantJob(std::function<void()> job);
     std::shared_ptr<std::atomic<bool>> assistantCancellation;
 
-    juce::StringArray getCurrentModuleOrder() const;
     void applyModuleOrder(const juce::StringArray& savedOrder, bool restoreDefaults);
     void notifyGraphChanged();
+    void prepareAssistantHistory(double sampleRate);
     std::shared_ptr<const oxygen::AssistantRackState> captureAssistantRack() const;
     void applyMasteringParameters(const oxygen::MasteringParameters& params);
     juce::AudioBuffer<float> buildAssistantAnalysisBuffer(double* capturedSampleRate = nullptr);

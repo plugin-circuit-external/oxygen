@@ -81,7 +81,11 @@ namespace oxygen
             }
         }
 
+       #ifdef OXYGEN_AUDIO_QUEUE_SIZE
+        static constexpr int bufferSize = OXYGEN_AUDIO_QUEUE_SIZE;
+       #else
         static constexpr int bufferSize = 16384; // Holds enough samples
+       #endif
         juce::AbstractFifo abstractFifo { bufferSize };
         std::array<float, bufferSize> leftBuffer {};
         std::array<float, bufferSize> rightBuffer {};

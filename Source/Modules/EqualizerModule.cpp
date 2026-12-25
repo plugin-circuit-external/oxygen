@@ -132,7 +132,7 @@ namespace oxygen
 
     juce::AudioProcessorEditor* EqualizerModule::createEditor()
     {
-        return new EqualizerEditor(*this, apvts);
+        return OXYGEN_NEW_EDITOR(EqualizerEditor(*this, apvts));
     }
 
 }

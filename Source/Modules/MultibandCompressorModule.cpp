@@ -212,7 +212,7 @@ namespace oxygen
 
     juce::AudioProcessorEditor* MultibandCompressorModule::createEditor()
     {
-        return new MultibandCompressorEditor(*this, apvts);
+        return OXYGEN_NEW_EDITOR(MultibandCompressorEditor(*this, apvts));
     }
 
 }

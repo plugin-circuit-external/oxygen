@@ -315,6 +315,6 @@ namespace oxygen
 
     juce::AudioProcessorEditor* MasterRebalanceModule::createEditor()
     {
-        return new RebalanceEditor(*this);
+        return OXYGEN_NEW_EDITOR(RebalanceEditor(*this));
     }
 }
