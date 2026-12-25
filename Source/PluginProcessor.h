@@ -169,10 +169,15 @@ private:
     using ReferenceRequest = std::shared_ptr<std::atomic<bool>>;
     ReferenceRequest pendingReference;
     ReferenceRequest beginReferenceLoad();
-    bool readAndStoreReference(const juce::File&, const ReferenceRequest&, juce::String& error);
+    oxygen::Steps<bool> readAndStoreReference(const juce::File&, const ReferenceRequest&, juce::String& error);
     std::function<void()> graphChangedCallback;
     std::unique_ptr<juce::ThreadPool> assistantJobs; // made for the first job
-    void runAssistantJob(std::function<void()> job);
+    std::unique_ptr<juce::Timer> assistantStepper; // in WebAssembly, instead of the threads
+    void runAssistantJob(std::function<oxygen::Steps<void>()> job);
+    oxygen::Steps<bool> createMasterAssistantSuggestionSteps(oxygen::MasteringParameters&,
+        const oxygen::InferenceEngine::CancellationCheck&, const oxygen::AssistantContext&);
+    oxygen::Steps<bool> createReferenceMatchSuggestionSteps(oxygen::MasteringParameters&, juce::String& errorMessage,
+        const oxygen::InferenceEngine::CancellationCheck&, float eqAmount, float smoothingOctaves, float intensity);
     std::shared_ptr<std::atomic<bool>> assistantCancellation;
 
     void applyModuleOrder(const juce::StringArray& savedOrder, bool restoreDefaults);

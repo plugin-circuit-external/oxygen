@@ -668,17 +668,38 @@ void OxygenAudioProcessor::cancelAssistantAnalysis()
     // observes the same token at bounded checkpoints and unwinds normally.
     if (assistantJobs != nullptr)
         assistantJobs->removeAllJobs(true, 0);
+    assistantStepper.reset(); // ends a job without a thread at once
 }
 
-void OxygenAudioProcessor::runAssistantJob(std::function<void()> job)
+#if JUCE_WASM
+// Without threads: the job runs on the message thread, for 10 ms at each call of the timer. A hidden page calls
+// a few times a second at most, and nobody waits for its next picture: then it's 200 ms.
+struct AssistantStepper final : public juce::Timer
+{
+    explicit AssistantStepper(std::function<oxygen::Steps<void>()> j) : job(std::move(j)), steps(job()) { startTimer(1); }
+
+    void timerCallback() override
+    {
+        const double now = juce::Time::getMillisecondCounterHiRes();
+        if (steps.advance(now + (now - lastEnd > 150.0 ? 200.0 : 10.0)))
+            stopTimer();
+        lastEnd = juce::Time::getMillisecondCounterHiRes();
+    }
+
+    std::function<oxygen::Steps<void>()> job;
+    oxygen::Steps<void> steps;
+    double lastEnd = juce::Time::getMillisecondCounterHiRes();
+};
+#endif
+
+void OxygenAudioProcessor::runAssistantJob(std::function<oxygen::Steps<void>()> job)
 {
    #if JUCE_WASM
-    // Without threads. Leaves the time to draw the window that says it is working.
-    juce::Timer::callAfterDelay(100, std::move(job));
+    assistantStepper = std::make_unique<AssistantStepper>(std::move(job));
    #else
     if (assistantJobs == nullptr)
         assistantJobs = std::make_unique<juce::ThreadPool>(1);
-    assistantJobs->addJob(std::move(job));
+    assistantJobs->addJob([job = std::move(job)] { job().finish(); });
    #endif
 }
 
@@ -688,13 +709,13 @@ void OxygenAudioProcessor::createAssistantSuggestionAsync(bool reference, Assist
     cancelAssistantAnalysis();
     auto cancelled = std::make_shared<std::atomic<bool>>(false);
     assistantCancellation = cancelled;
-    runAssistantJob([this, reference, context, callback = std::move(callback), cancelled]
+    runAssistantJob([this, reference, context, callback = std::move(callback), cancelled]() -> oxygen::Steps<void>
     {
         const oxygen::InferenceEngine::CancellationCheck shouldCancel = [cancelled]
         {
             return cancelled->load(std::memory_order_relaxed);
         };
-        if (shouldCancel()) return;
+        if (shouldCancel()) co_return;
         oxygen::MasteringParameters params;
         juce::String error;
         bool success = false;
@@ -710,20 +731,20 @@ void OxygenAudioProcessor::createAssistantSuggestionAsync(bool reference, Assist
             if (!canAdjust)
                 error = "Add or enable a factory processor before using the assistant.";
             else if (reference)
-                success = createReferenceMatchSuggestion(params, error, shouldCancel, context.referenceEqAmount,
+                success = co_await createReferenceMatchSuggestionSteps(params, error, shouldCancel, context.referenceEqAmount,
                                                          context.referenceSmoothingOctaves, context.intensity);
             else
-                success = createMasterAssistantSuggestion(params, shouldCancel, context);
+                success = co_await createMasterAssistantSuggestionSteps(params, shouldCancel, context);
         }
         catch (const oxygen::AnalysisCancelled&)
         {
-            return;
+            co_return;
         }
         catch (const std::exception&)
         {
             error = "Unable to finish analysis. Try a shorter capture.";
         }
-        if (shouldCancel()) return;
+        if (shouldCancel()) co_return;
         juce::MessageManager::callAsync([callback, success, params, error, cancelled]
         {
             // Cancellation can happen after completion was queued, including
@@ -746,19 +767,25 @@ bool OxygenAudioProcessor::triggerMasterAssistant()
 bool OxygenAudioProcessor::createMasterAssistantSuggestion(oxygen::MasteringParameters& params,
     const oxygen::InferenceEngine::CancellationCheck& shouldCancel, const oxygen::AssistantContext& context)
 {
+    return createMasterAssistantSuggestionSteps(params, shouldCancel, context).finish();
+}
+
+oxygen::Steps<bool> OxygenAudioProcessor::createMasterAssistantSuggestionSteps(oxygen::MasteringParameters& params,
+    const oxygen::InferenceEngine::CancellationCheck& shouldCancel, const oxygen::AssistantContext& context)
+{
     if (!hasAssistantCapturedSignal())
-        return false;
+        co_return false;
 
     double capturedSampleRate = 44100.0;
     auto analysisBuffer = buildAssistantAnalysisBuffer(&capturedSampleRate);
     if (analysisBuffer.getNumSamples() < 1024)
-        return false;
+        co_return false;
 
-    params = (inferenceEngine != nullptr)
-           ? inferenceEngine->predict(analysisBuffer, capturedSampleRate, context, shouldCancel, captureAssistantRack())
-           : oxygen::MasteringParameters {};
+    params = {};
+    if (inferenceEngine != nullptr)
+        params = co_await inferenceEngine->predictSteps(analysisBuffer, capturedSampleRate, context, shouldCancel, captureAssistantRack());
 
-    return params.usedAnalysis;
+    co_return params.usedAnalysis;
 }
 
 bool OxygenAudioProcessor::applyMasterAssistantSuggestion(const oxygen::MasteringParameters& suggestion)
@@ -797,24 +824,24 @@ OxygenAudioProcessor::ReferenceRequest OxygenAudioProcessor::beginReferenceLoad(
     return pendingReference;
 }
 
-bool OxygenAudioProcessor::readAndStoreReference(const juce::File& file, const ReferenceRequest& cancelled,
+oxygen::Steps<bool> OxygenAudioProcessor::readAndStoreReference(const juce::File& file, const ReferenceRequest& cancelled,
                                                 juce::String& error)
 {
     auto recording = std::make_shared<ReferenceRecording>();
-    if (!oxygen::readReferenceExcerpt(file, recording->audio, recording->sampleRate, error,
+    if (!co_await oxygen::readReferenceExcerptSteps(file, recording->audio, recording->sampleRate, error,
                                       [&] { return cancelled->load(); }))
-        return false;
+        co_return false;
     recording->name = file.getFileName();
 
     const juce::ScopedLock lock(referenceLock);
-    if (cancelled->load()) return false;
+    if (cancelled->load()) co_return false;
     loadedReference = std::move(recording);
-    return true;
+    co_return true;
 }
 
 bool OxygenAudioProcessor::loadReferenceAudioFile(const juce::File& file, juce::String& error)
 {
-    return readAndStoreReference(file, beginReferenceLoad(), error);
+    return readAndStoreReference(file, beginReferenceLoad(), error).finish();
 }
 
 void OxygenAudioProcessor::loadReferenceAudioFileAsync(const juce::File& file, ReferenceLoadCallback callback)
@@ -822,14 +849,14 @@ void OxygenAudioProcessor::loadReferenceAudioFileAsync(const juce::File& file, R
     cancelAssistantAnalysis();
     auto cancelled = beginReferenceLoad();
     assistantCancellation = cancelled;
-    runAssistantJob([this, file, callback = std::move(callback), cancelled]
+    runAssistantJob([this, file, callback = std::move(callback), cancelled]() -> oxygen::Steps<void>
     {
-        if (cancelled->load()) return;
+        if (cancelled->load()) co_return;
         juce::String error;
         bool ok = false;
-        try { ok = readAndStoreReference(file, cancelled, error); }
+        try { ok = co_await readAndStoreReference(file, cancelled, error); }
         catch (const std::exception&) { error = "Unable to load the reference recording."; }
-        if (cancelled->load()) return;
+        if (cancelled->load()) co_return;
         juce::MessageManager::callAsync([callback, cancelled, error, ok]
         {
             if (!cancelled->load()) callback(ok, error);
@@ -860,10 +887,16 @@ juce::String OxygenAudioProcessor::getLoadedReferenceName() const
 bool OxygenAudioProcessor::createReferenceMatchSuggestion(oxygen::MasteringParameters& params, juce::String& errorMessage,
     const oxygen::InferenceEngine::CancellationCheck& shouldCancel, float eqAmount, float smoothingOctaves, float intensity)
 {
+    return createReferenceMatchSuggestionSteps(params, errorMessage, shouldCancel, eqAmount, smoothingOctaves, intensity).finish();
+}
+
+oxygen::Steps<bool> OxygenAudioProcessor::createReferenceMatchSuggestionSteps(oxygen::MasteringParameters& params, juce::String& errorMessage,
+    const oxygen::InferenceEngine::CancellationCheck& shouldCancel, float eqAmount, float smoothingOctaves, float intensity)
+{
     if (!hasAssistantCapturedSignal())
     {
         errorMessage = "No mix signal was captured for matching.";
-        return false;
+        co_return false;
     }
 
     std::shared_ptr<const ReferenceRecording> reference;
@@ -874,7 +907,7 @@ bool OxygenAudioProcessor::createReferenceMatchSuggestion(oxygen::MasteringParam
     if (reference == nullptr)
     {
         errorMessage = "No valid reference file is loaded.";
-        return false;
+        co_return false;
     }
 
     double capturedSampleRate = 44100.0;
@@ -882,20 +915,20 @@ bool OxygenAudioProcessor::createReferenceMatchSuggestion(oxygen::MasteringParam
     if (sourceBuffer.getNumSamples() < 1024)
     {
         errorMessage = "Unable to capture enough mix audio for matching.";
-        return false;
+        co_return false;
     }
 
-    params = (inferenceEngine != nullptr)
-           ? inferenceEngine->matchReference(sourceBuffer, capturedSampleRate,
-                                             reference->audio, reference->sampleRate, shouldCancel, eqAmount, smoothingOctaves, captureAssistantRack(), intensity)
-           : oxygen::MasteringParameters {};
+    params = {};
+    if (inferenceEngine != nullptr)
+        params = co_await inferenceEngine->matchReferenceSteps(sourceBuffer, capturedSampleRate,
+                                             reference->audio, reference->sampleRate, shouldCancel, eqAmount, smoothingOctaves, captureAssistantRack(), intensity);
 
     if (!params.usedAnalysis)
     {
         errorMessage = "The mix or reference does not contain enough valid audio.";
-        return false;
+        co_return false;
     }
-    return true;
+    co_return true;
 }
 
 std::shared_ptr<const oxygen::AssistantRackState> OxygenAudioProcessor::captureAssistantRack() const

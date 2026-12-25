@@ -1,6 +1,7 @@
 #pragma once
 
 #include <JuceHeader.h>
+#include "../AI/AnalysisSteps.h"
 #include <array>
 #include <cmath>
 #include <numeric>
@@ -42,7 +43,7 @@ namespace oxygen::dsp
     // Four 100 ms hops form each integrated block. Thirty hops form the 3 s
     // short-term window. Only complete windows contribute to the gates.
     template <class CheckCancellation>
-    std::pair<float, float> measureProgramLoudness(const juce::AudioBuffer<float>& audio,
+    oxygen::Steps<std::pair<float, float>> measureProgramLoudnessSteps(const juce::AudioBuffer<float>& audio,
                                                    double sampleRate, CheckCancellation check)
     {
         const auto toLufs = [](double energy)
@@ -52,7 +53,7 @@ namespace oxygen::dsp
         const int samples = audio.getNumSamples();
         const int channels = juce::jmin(2, audio.getNumChannels());
         if (samples == 0 || channels == 0 || !std::isfinite(sampleRate) || sampleRate < 8000.0)
-            return { -100.0f, -100.0f };
+            co_return { -100.0f, -100.0f };
 
         using Filter = juce::dsp::IIR::Filter<double>;
         std::array<Filter, 2> shelves, highPasses;
@@ -74,7 +75,7 @@ namespace oxygen::dsp
         float shortTerm = -100.0f;
         for (int hop = 1, start = 0; start < samples; ++hop)
         {
-            check();
+            co_await check();
             const int next = boundary(hop);
             const int end = juce::jmin(next, samples);
             for (int ch = 0; ch < channels; ++ch)
@@ -109,7 +110,7 @@ namespace oxygen::dsp
         if (samples < boundary(30))
             shortTerm = toLufs(total / samples);
         if (blocks.empty())
-            return { -100.0f, shortTerm };
+            co_return { -100.0f, shortTerm };
 
         const double mean = std::accumulate(blocks.begin(), blocks.end(), 0.0) / (double) blocks.size();
         const double relativeGate = mean * 0.1; // 10 LU below the absolute-gated mean
@@ -121,6 +122,13 @@ namespace oxygen::dsp
                 gated += energy;
                 ++count;
             }
-        return { toLufs(gated / (double) count), shortTerm };
+        co_return { toLufs(gated / (double) count), shortTerm };
+    }
+
+    template <class CheckCancellation>
+    std::pair<float, float> measureProgramLoudness(const juce::AudioBuffer<float>& audio,
+                                                   double sampleRate, CheckCancellation check)
+    {
+        return measureProgramLoudnessSteps(audio, sampleRate, [&] { check(); return std::suspend_never {}; }).finish();
     }
 }

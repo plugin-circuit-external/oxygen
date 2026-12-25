@@ -15,11 +15,11 @@ namespace oxygen
     // Compare equal-length excerpts on a one-second grid, including the
     // exact file tail. Accumulate energy once, recording prefix sums at the
     // start/end boundaries even when the final second is only partly filled.
-    static std::optional<int64_t> findRepresentativeExcerptStart(juce::AudioFormatReader& reader,
+    static Steps<std::optional<int64_t>> findRepresentativeExcerptStart(juce::AudioFormatReader& reader,
             int64_t length, const oxygen::InferenceEngine::CancellationCheck& cancelled)
     {
         const auto lastStart = reader.lengthInSamples - length;
-        if (lastStart == 0) return 0;
+        if (lastStart == 0) co_return 0;
         const int64_t hop = std::max<int64_t>(1, std::llround(reader.sampleRate));
         std::vector<int64_t> starts;
         for (int64_t start = 0; start < lastStart; start += hop)
@@ -32,7 +32,8 @@ namespace oxygen
         size_t nextStart = 0, nextEnd = 0;
         while (nextEnd < starts.size())
         {
-            if (cancelled && cancelled()) return {};
+            if (cancelled && cancelled()) co_return {};
+            co_await Checkpoint {};
             if (nextStart < starts.size() && offset == starts[nextStart])
                 prefixes[nextStart++] = energy;
             if (offset == starts[nextEnd] + length)
@@ -44,7 +45,7 @@ namespace oxygen
             auto end = starts[nextEnd] + length;
             if (nextStart < starts.size()) end = std::min(end, starts[nextStart]);
             const int frames = (int) std::min<int64_t>(block.getNumSamples(), end - offset);
-            if (!reader.read(&block, 0, frames, offset, true, true)) return {};
+            if (!reader.read(&block, 0, frames, offset, true, true)) co_return {};
             for (int ch = 0; ch < block.getNumChannels(); ++ch)
             {
                 const auto* input = block.getReadPointer(ch);
@@ -53,17 +54,17 @@ namespace oxygen
             }
             offset += frames;
         }
-        return bestStart;
+        co_return bestStart;
     }
 
-    bool readReferenceExcerpt(const juce::File& file, juce::AudioBuffer<float>& audio,
+    Steps<bool> readReferenceExcerptSteps(const juce::File& file, juce::AudioBuffer<float>& audio,
                                    double& sampleRate, juce::String& error,
                                    const InferenceEngine::CancellationCheck& cancelled)
     {
         if (!isSupportedReferenceFile(file))
         {
             error = "Choose a WAV or FLAC reference.";
-            return false;
+            co_return false;
         }
         juce::AudioFormatManager formats;
         formats.registerFormat(new juce::WavAudioFormat(), true);
@@ -74,27 +75,34 @@ namespace oxygen
             || reader->sampleRate * referenceAnalysisWindowSeconds > std::numeric_limits<int>::max())
         {
             error = "Choose a readable reference with at least 1024 samples and a sample rate of 16 kHz or higher.";
-            return false;
+            co_return false;
         }
         sampleRate = reader->sampleRate;
         const auto length = (int) std::min<int64_t>(reader->lengthInSamples,
                                                     std::llround(sampleRate * referenceAnalysisWindowSeconds));
-        auto start = findRepresentativeExcerptStart(*reader, length, cancelled);
+        auto start = co_await findRepresentativeExcerptStart(*reader, length, cancelled);
         if (!start)
         {
             error = "Unable to scan the reference recording.";
-            return false;
+            co_return false;
         }
         audio.setSize((int) std::min(2u, reader->numChannels), length);
         for (int pos = 0; pos < length; pos += 16384)
         {
-            if (cancelled && cancelled()) return false;
+            if (cancelled && cancelled()) co_return false;
+            co_await Checkpoint {};
             if (!reader->read(&audio, pos, std::min(16384, length - pos), *start + pos, true, true))
             {
                 error = "Unable to read audio data from the reference.";
-                return false;
+                co_return false;
             }
         }
-        return true;
+        co_return true;
+    }
+
+    bool readReferenceExcerpt(const juce::File& file, juce::AudioBuffer<float>& audio, double& sampleRate,
+                              juce::String& error, const InferenceEngine::CancellationCheck& cancelled)
+    {
+        return readReferenceExcerptSteps(file, audio, sampleRate, error, cancelled).finish();
     }
 }

@@ -20,10 +20,11 @@ namespace oxygen
 {
     namespace
     {
-        void checkCancellation(const InferenceEngine::CancellationCheck& shouldCancel)
+        Checkpoint checkCancellation(const InferenceEngine::CancellationCheck& shouldCancel)
         {
             if (shouldCancel && shouldCancel())
                 throw AnalysisCancelled();
+            return {};
         }
 
         constexpr int eqBandCount = MasteringParameters::eqBandCount;
@@ -94,11 +95,11 @@ namespace oxygen
             return 10.0f * std::log10((float) juce::jmax(meanSquare, 1.0e-12));
         }
 
-        float measureStrictTruePeak(const juce::AudioBuffer<float>& recentAudio, int numChannels, int numSamples,
+        Steps<float> measureStrictTruePeak(const juce::AudioBuffer<float>& recentAudio, int numChannels, int numSamples,
                                     const InferenceEngine::CancellationCheck& shouldCancel)
         {
-            return dsp::reconstructedPeak4x(recentAudio, numChannels, numSamples,
-                                            [&] { checkCancellation(shouldCancel); });
+            return dsp::reconstructedPeak4xSteps(recentAudio, numChannels, numSamples,
+                                                 [&] { return checkCancellation(shouldCancel); });
         }
 
         std::array<float, eqBandCount + 1> makeEqBandEdges(float maxFreq)
@@ -520,10 +521,10 @@ namespace oxygen
                                      + ", soften=" + juce::String(softenAmount, 2));
         }
 
-        AnalysisFeatures extractFeatures(const juce::AudioBuffer<float>& recentAudio, double sampleRate,
+        Steps<AnalysisFeatures> extractFeatures(const juce::AudioBuffer<float>& recentAudio, double sampleRate,
                                          const InferenceEngine::CancellationCheck& shouldCancel)
         {
-            checkCancellation(shouldCancel);
+            co_await checkCancellation(shouldCancel);
             AnalysisFeatures features;
             features.bandPeakDb.fill(-100.0f);
             features.bandRmsDb.fill(-100.0f);
@@ -535,7 +536,7 @@ namespace oxygen
             const int numChannels = juce::jmin(recentAudio.getNumChannels(), 2);
             const int numSamples = recentAudio.getNumSamples();
             if (numChannels == 0 || numSamples < 1024 || !std::isfinite(sampleRate) || sampleRate < 16000.0)
-                return features;
+                co_return features;
 
             const auto* left = recentAudio.getReadPointer(0);
             const auto* right = (numChannels > 1) ? recentAudio.getReadPointer(1) : left;
@@ -554,11 +555,11 @@ namespace oxygen
 
             for (int sample = 0; sample < numSamples; ++sample)
             {
-                if ((sample & 4095) == 0) checkCancellation(shouldCancel);
+                if ((sample & 4095) == 0) co_await checkCancellation(shouldCancel);
                 const float l = left[sample];
                 const float r = right[sample];
                 if (!std::isfinite(l) || !std::isfinite(r))
-                    return features;
+                    co_return features;
                 const float mid = 0.5f * (l + r);
                 const float side = 0.5f * (l - r);
 
@@ -579,11 +580,11 @@ namespace oxygen
 
             peak = std::max(peak, windowPeak);
             if (peak < 1.0e-6f)
-                return features;
+                co_return features;
 
             const double overallMeanSquare = (sumL2 + sumR2) / (2.0 * numSamples);
             features.peakDb = gainToDbSafe(peak);
-            features.truePeakDb = gainToDbSafe(measureStrictTruePeak(recentAudio, numChannels, numSamples, shouldCancel));
+            features.truePeakDb = gainToDbSafe(co_await measureStrictTruePeak(recentAudio, numChannels, numSamples, shouldCancel));
             features.typicalPeakDb = features.truePeakDb;
             if (windowPeaks.size() >= 10)
             {
@@ -595,7 +596,7 @@ namespace oxygen
             features.gatedRmsDb = features.rmsDb;
             features.crestDb = features.truePeakDb - features.rmsDb;
             std::tie(features.integratedLufs, features.shortTermLufs)
-                = dsp::measureProgramLoudness(recentAudio, sampleRate, [&] { checkCancellation(shouldCancel); });
+                = co_await dsp::measureProgramLoudnessSteps(recentAudio, sampleRate, [&] { return checkCancellation(shouldCancel); });
             if (features.integratedLufs > -99.0f)
                 features.gatedRmsDb = features.integratedLufs;
 
@@ -635,7 +636,7 @@ namespace oxygen
 
             for (const int startSample : frameStarts)
             {
-                checkCancellation(shouldCancel);
+                co_await checkCancellation(shouldCancel);
                 std::fill(fftLeft.begin(), fftLeft.end(), 0.0f);
                 std::fill(fftRight.begin(), fftRight.end(), 0.0f);
                 std::array<double, eqBandCount> frameBandEnergy {};
@@ -865,7 +866,7 @@ namespace oxygen
 
             for (int sample = 0; sample < numSamples; ++sample)
             {
-                if ((sample & 4095) == 0) checkCancellation(shouldCancel);
+                if ((sample & 4095) == 0) co_await checkCancellation(shouldCancel);
                 std::array<float, 4> splitBandL {};
                 std::array<float, 4> splitBandR {};
 
@@ -915,7 +916,7 @@ namespace oxygen
             }
 
             features.valid = true;
-            return features;
+            co_return features;
         }
 
         struct GenrePattern
@@ -2255,13 +2256,13 @@ namespace oxygen
 
     static constexpr int previewBlockSize = 512;
 
-    static void renderModule(MasteringModule& module, juce::AudioBuffer<float>& data,
+    static Steps<void> renderModule(MasteringModule& module, juce::AudioBuffer<float>& data,
                              const InferenceEngine::CancellationCheck& shouldCancel)
     {
         juce::MidiBuffer midi;
         for (int start = 0; start < data.getNumSamples(); start += previewBlockSize)
         {
-            checkCancellation(shouldCancel);
+            co_await checkCancellation(shouldCancel);
             juce::AudioBuffer<float> block(data.getArrayOfWritePointers(), data.getNumChannels(), start,
                 juce::jmin(previewBlockSize, data.getNumSamples() - start));
             module.processBlock(block, midi);
@@ -2272,7 +2273,7 @@ namespace oxygen
 
     // Average band energy complements the initial robust median estimate:
     // this pass measures the spectrum actually printed by the candidate rack.
-    static BandProfile renderedBandProfile(const juce::AudioBuffer<float>& audio, double rate, double bandwidth,
+    static Steps<BandProfile> renderedBandProfile(const juce::AudioBuffer<float>& audio, double rate, double bandwidth,
                                            const InferenceEngine::CancellationCheck& shouldCancel)
     {
         const int frames = std::min(audio.getNumSamples(), juce::roundToInt(0.32 * rate));
@@ -2289,7 +2290,7 @@ namespace oxygen
         const auto starts = makeFrameStarts(audio.getNumSamples(), frames, std::max(1, frames / 4));
         for (int start : starts)
         {
-            checkCancellation(shouldCancel);
+            co_await checkCancellation(shouldCancel);
             for (int ch = 0; ch < std::min(2, audio.getNumChannels()); ++ch)
             {
                 std::fill(data.begin(), data.end(), 0.0f);
@@ -2304,7 +2305,7 @@ namespace oxygen
         BandProfile spectrum {};
         for (size_t i = 0; i < spectrum.size(); ++i)
             spectrum[i] = meanSquareToDbSafe(power[i]);
-        return spectrum;
+        co_return spectrum;
     }
 
     static void smoothReferenceDifferences(BandProfile& referenceDeltaDb, const BandProfile& referenceWeights,
@@ -2356,7 +2357,7 @@ namespace oxygen
     // Reference Match keeps insert settings when Apply writes the core modules.
     // Estimate the source profile with those inserts in their relative order.
     // Calibration later measures their actual interaction with the complete rack.
-    static AnalysisFeatures analyseReferenceSource(const juce::AudioBuffer<float>& input, double rate,
+    static Steps<AnalysisFeatures> analyseReferenceSource(const juce::AudioBuffer<float>& input, double rate,
                                                    const AssistantRackState* snapshot, bool& hasActiveInsert,
                                                    const InferenceEngine::CancellationCheck& shouldCancel)
     {
@@ -2367,7 +2368,7 @@ namespace oxygen
             for (const auto& saved : *snapshot)
             {
                 if (saved.catalogueIndex < coreModuleCount) continue;
-                checkCancellation(shouldCancel);
+                co_await checkCancellation(shouldCancel);
                 auto module = copyModule(saved.catalogueIndex, &saved);
                 if (module->getBypassParameter()->getValue() >= 0.5f) continue;
                 module->setPlayConfigDetails(channels, channels, rate, previewBlockSize);
@@ -2377,26 +2378,26 @@ namespace oxygen
             }
         hasActiveInsert = !inserts.empty();
         if (inserts.empty())
-            return extractFeatures(input, rate, shouldCancel);
+            co_return co_await extractFeatures(input, rate, shouldCancel);
         juce::AudioBuffer<float> processed(channels, input.getNumSamples() + latency);
         processed.clear();
         for (int ch = 0; ch < channels; ++ch)
             processed.copyFrom(ch, 0, input, ch, 0, input.getNumSamples());
         for (auto& module : inserts)
-            renderModule(*module, processed, shouldCancel);
+            co_await renderModule(*module, processed, shouldCancel);
         juce::AudioBuffer<float> aligned(processed.getArrayOfWritePointers(), channels, latency, input.getNumSamples());
-        return extractFeatures(aligned, rate, shouldCancel);
+        co_return co_await extractFeatures(aligned, rate, shouldCancel);
     }
 
-    static void calibrateLoudness(MasteringParameters& params,
+    static Steps<void> calibrateLoudness(MasteringParameters& params,
                                   const juce::AudioBuffer<float>& audio, double sampleRate,
                                   float targetLufs, float reductionBudgetDb,
                                   const InferenceEngine::CancellationCheck& shouldCancel,
                                   std::shared_ptr<const AssistantRackState> snapshot,
-                                  const std::function<void(const juce::AudioBuffer<float>&)>& onBestRender = {})
+                                  const std::function<Steps<void>(const juce::AudioBuffer<float>&)>& onBestRender = {})
     {
-        const auto check = [&] { checkCancellation(shouldCancel); };
-        check();
+        const auto check = [&] { return checkCancellation(shouldCancel); };
+        co_await check();
         constexpr int blockSize = previewBlockSize;
         const int channels = juce::jmin(2, audio.getNumChannels());
         const int samples = audio.getNumSamples();
@@ -2415,7 +2416,7 @@ namespace oxygen
         params.maximizerThreshold = 0.0f;
         for (size_t i = 0; i < count; ++i)
         {
-            check();
+            co_await check();
             const auto* saved = params.previewRack ? &(*params.previewRack)[i] : nullptr;
             auto module = copyModule(saved ? saved->catalogueIndex : i, saved);
             if (module->getBypassParameter()->getValue() < 0.5f)
@@ -2460,20 +2461,20 @@ namespace oxygen
             prefix.copyFrom(ch, 0, audio, ch, 0, samples);
         const size_t firstVariable = std::min(trimIndex, limiterIndex);
         for (size_t i = 0; i < firstVariable; ++i)
-            renderModule(*rack[i], prefix, shouldCancel);
+            co_await renderModule(*rack[i], prefix, shouldCancel);
 
         juce::AudioBuffer<float> output;
         const auto aligned = [&](juce::AudioBuffer<float>& buffer, int delay)
         {
             return juce::AudioBuffer<float>(buffer.getArrayOfWritePointers(), channels, delay, samples);
         };
-        const auto peakOf = [&](juce::AudioBuffer<float>& data, int delay)
+        const auto peakOf = [&](juce::AudioBuffer<float>& data, int delay) -> Steps<float>
         {
             const auto view = aligned(data, delay);
-            return gainToDbSafe(measureStrictTruePeak(view, channels, samples, shouldCancel));
+            co_return gainToDbSafe(co_await measureStrictTruePeak(view, channels, samples, shouldCancel));
         };
         float limiterInputDb = -100.0f;
-        const auto render = [&](bool measureHeadroom)
+        const auto render = [&](bool measureHeadroom) -> Steps<float>
         {
             output.makeCopyOf(prefix, true);
             for (size_t i = firstVariable; i < count; ++i)
@@ -2483,32 +2484,32 @@ namespace oxygen
                 {
                     module.getBypassParameter()->setValueNotifyingHost(measureHeadroom ? 1.0f : 0.0f);
                     if (measureHeadroom)
-                        limiterInputDb = peakOf(output, limiterInputLatency);
+                        limiterInputDb = co_await peakOf(output, limiterInputLatency);
                 }
                 applyParametersToModule(&module, params);
                 module.prepareToPlay(sampleRate, blockSize);
-                renderModule(module, output, shouldCancel);
+                co_await renderModule(module, output, shouldCancel);
             }
-            return dsp::measureProgramLoudness(aligned(output, latency), sampleRate, check).first;
+            co_return (co_await dsp::measureProgramLoudnessSteps(aligned(output, latency), sampleRate, check)).first;
         };
 
         // The first pass includes every insert and bypass except for the active
         // limiter's gain law, which is temporarily bypassed to measure headroom.
         const bool trimActive = trimIndex < count;
         const bool limiterActive = limiterIndex < count;
-        const float baseline = render(true);
+        const float baseline = co_await render(true);
         params.targetLufs = targetLufs;
         if (baseline <= -99.0f || !std::isfinite(baseline))
         {
             params.usedAnalysis = false;
-            return;
+            co_return;
         }
         if (!limiterActive && !trimActive)
         {
             params.previewLufs = baseline;
-            params.previewTruePeakDb = peakOf(output, latency);
-            if (onBestRender) onBestRender(aligned(output, latency));
-            return;
+            params.previewTruePeakDb = co_await peakOf(output, latency);
+            if (onBestRender) co_await onBestRender(aligned(output, latency));
+            co_return;
         }
 
         // With a bypassed Maximizer the only available gain is the physical
@@ -2516,7 +2517,7 @@ namespace oxygen
         const float lower = trimActive ? -48.0f : 0.0f;
         const float physicalUpper = limiterActive ? 48.0f : gainToDbSafe(2.0f / baseTrim);
         const float headroom = limiterActive ? params.maximizerCeiling - limiterInputDb + reductionBudgetDb
-                                            : params.maximizerCeiling - peakOf(output, latency);
+                                            : params.maximizerCeiling - co_await peakOf(output, latency);
         const float deliveryCeiling = params.maximizerCeiling;
         const bool hasPostProcessing = limiterActive && std::any_of(
             rack.begin() + (std::ptrdiff_t) limiterIndex + 1, rack.end(),
@@ -2550,9 +2551,9 @@ namespace oxygen
         const int maxPasses = canMeasureLimiterLoss ? 8 : 6;
         for (int pass = 0; pass < maxPasses; ++pass)
         {
-            check();
+            co_await check();
             setDrive(drive);
-            const float loudness = render(false);
+            const float loudness = co_await render(false);
             if (!std::isfinite(loudness) || loudness <= -99.0f)
                 break;
             if (canMeasureLimiterLoss && drive > lower
@@ -2567,7 +2568,7 @@ namespace oxygen
                 drive = next;
                 continue;
             }
-            const float peak = peakOf(output, latency);
+            const float peak = co_await peakOf(output, latency);
             if (!std::isfinite(peak))
                 break;
             const float error = targetLufs - loudness;
@@ -2582,7 +2583,7 @@ namespace oxygen
                 bestExcess = excess;
                 params.previewLufs = loudness;
                 params.previewTruePeakDb = peak;
-                if (onBestRender) onBestRender(aligned(output, latency));
+                if (onBestRender) co_await onBestRender(aligned(output, latency));
             }
             const float oldCeiling = params.maximizerCeiling;
             if (excess > 0.0f)
@@ -2618,30 +2619,30 @@ namespace oxygen
 
     // Measure contrast on identical 200 ms windows of the input and the
     // latency-aligned preview. Ignore silence and very short captures.
-    static float contrastDb(const juce::AudioBuffer<float>& audio, double rate,
+    static Steps<float> contrastDb(const juce::AudioBuffer<float>& audio, double rate,
                             const InferenceEngine::CancellationCheck& cancel)
     {
         const int length = juce::jmax(1, juce::roundToInt(rate * 0.2));
         std::vector<float> levels;
         for (int n = 0; n + length <= audio.getNumSamples(); n += length)
         {
-            checkCancellation(cancel);
+            co_await checkCancellation(cancel);
             float energy = 0;
             for (int ch = 0; ch < audio.getNumChannels(); ++ch)
                 energy += juce::square(audio.getRMSLevel(ch, n, length));
             levels.push_back(10.0f * std::log10(energy + 1.0e-14f));
         }
-        if (levels.size() < 10) return 0;
+        if (levels.size() < 10) co_return 0;
         std::sort(levels.begin(), levels.end());
         const auto start = std::lower_bound(levels.begin(), levels.end(), levels.back() - 35.0f);
         const auto span = levels.end() - start - 1;
-        if (span < 9) return 0;
+        if (span < 9) co_return 0;
         const auto quantile = [&](int decile)
         {
             const auto index = span * decile;
             return juce::jmap((float) (index % 10) * 0.1f, start[index / 10], start[index / 10 + 1]);
         };
-        return quantile(9) - quantile(1);
+        co_return quantile(9) - quantile(1);
     }
 
     static float safeIntensity(float value)
@@ -2739,17 +2740,33 @@ namespace oxygen
         return preview;
     }
 
-    MasteringParameters InferenceEngine::predict(const juce::AudioBuffer<float>& recentAudio,
-                                                 double sampleRate,
-                                                 const AssistantContext& context,
+    MasteringParameters InferenceEngine::predict(const juce::AudioBuffer<float>& recentAudio, double sampleRate,
+                                                 const AssistantContext& context, const CancellationCheck& shouldCancel,
+                                                 std::shared_ptr<const AssistantRackState> rack)
+    {
+        return predictSteps(recentAudio, sampleRate, context, shouldCancel, std::move(rack)).finish();
+    }
+
+    MasteringParameters InferenceEngine::matchReference(const juce::AudioBuffer<float>& sourceAudio, double sourceSampleRate,
+                                                        const juce::AudioBuffer<float>& referenceAudio, double referenceSampleRate,
+                                                        const CancellationCheck& shouldCancel, float eqAmount, float smoothingOctaves,
+                                                        std::shared_ptr<const AssistantRackState> rack, float intensity)
+    {
+        return matchReferenceSteps(sourceAudio, sourceSampleRate, referenceAudio, referenceSampleRate,
+                                   shouldCancel, eqAmount, smoothingOctaves, std::move(rack), intensity).finish();
+    }
+
+    Steps<MasteringParameters> InferenceEngine::predictSteps(const juce::AudioBuffer<float>& recentAudio,
+                                                             double sampleRate,
+                                                             const AssistantContext& context,
                                                  const CancellationCheck& shouldCancel,
                                                  std::shared_ptr<const AssistantRackState> rack)
     {
         juce::ScopedNoDenormals noDenormals;
-        const auto features = extractFeatures(recentAudio, sampleRate, shouldCancel);
+        const auto features = co_await extractFeatures(recentAudio, sampleRate, shouldCancel);
         auto params = predictFromFeatures(features, context);
         if (!features.valid)
-            return params;
+            co_return params;
         bool detected = false;
         const auto resolved = resolveAssistantContext(features, context, detected);
         const auto genre = getGenreTuning(resolved.genre);
@@ -2782,11 +2799,11 @@ namespace oxygen
         for (auto& gain : params.eqBandGains)
             gain = juce::jlimit(-4.2f, 4.2f, intensity * gain);
         auto preview = suggestColour(params, features, resolved, rack);
-        const float contrast = contrastDb(recentAudio, sampleRate, shouldCancel);
+        const float contrast = co_await contrastDb(recentAudio, sampleRate, shouldCancel);
         float measured = 0;
         auto candidate = params;
-        const auto measure = [&](const auto& audio) { measured = contrastDb(audio, sampleRate, shouldCancel); };
-        calibrateLoudness(params, recentAudio, sampleRate, target, automatic ? 0.45f : budget, shouldCancel, preview, measure);
+        const auto measure = [&](const auto& audio) -> Steps<void> { measured = co_await contrastDb(audio, sampleRate, shouldCancel); };
+        co_await calibrateLoudness(params, recentAudio, sampleRate, target, automatic ? 0.45f : budget, shouldCancel, preview, measure);
         if (params.previewLufs && contrast - measured > 0.65f)
         {
             // A bass cut can flatten the arrangement even without limiting.
@@ -2798,17 +2815,17 @@ namespace oxygen
             candidate.proposedInsert.reset();
             candidate.insertName.clear();
             const auto firstContrast = measured;
-            calibrateLoudness(candidate, recentAudio, sampleRate, target, automatic ? 0.45f : budget,
+            co_await calibrateLoudness(candidate, recentAudio, sampleRate, target, automatic ? 0.45f : budget,
                               shouldCancel, rack, measure);
             if (candidate.previewLufs && measured > firstContrast
                 && *candidate.previewTruePeakDb <= std::max(*params.previewTruePeakDb, params.maximizerCeiling) + 0.02f)
                 params = std::move(candidate);
         }
         params.previewRack = std::move(rack);
-        return params;
+        co_return params;
     }
 
-    MasteringParameters InferenceEngine::matchReference(const juce::AudioBuffer<float>& sourceAudio,
+    Steps<MasteringParameters> InferenceEngine::matchReferenceSteps(const juce::AudioBuffer<float>& sourceAudio,
                                                         double sourceSampleRate,
                                                         const juce::AudioBuffer<float>& referenceAudio,
                                                         double referenceSampleRate,
@@ -2819,11 +2836,11 @@ namespace oxygen
     {
         juce::ScopedNoDenormals noDenormals;
         bool hasActiveInsert = false;
-        const auto sourceFeatures = analyseReferenceSource(sourceAudio, sourceSampleRate, rack.get(), hasActiveInsert, shouldCancel);
+        const auto sourceFeatures = co_await analyseReferenceSource(sourceAudio, sourceSampleRate, rack.get(), hasActiveInsert, shouldCancel);
         auto params = predictFromFeatures(sourceFeatures, {});
-        const auto referenceFeatures = extractFeatures(referenceAudio, referenceSampleRate, shouldCancel);
+        const auto referenceFeatures = co_await extractFeatures(referenceAudio, referenceSampleRate, shouldCancel);
         if (!sourceFeatures.valid || !referenceFeatures.valid)
-            return {};
+            co_return {};
 
         params.usedAnalysis = true;
         prepareNaturalReferenceFoundation(params);
@@ -3172,25 +3189,25 @@ namespace oxygen
         const float budget = 0.45f;
         if (!refineFinalSpectrum)
         {
-            calibrateLoudness(params, sourceAudio, sourceSampleRate, target, budget, shouldCancel, rack);
-            return params;
+            co_await calibrateLoudness(params, sourceAudio, sourceSampleRate, target, budget, shouldCancel, rack);
+            co_return params;
         }
 
         // Up to two bounded corrections on the complete active chain. Choose
         // the full-strength curve before scaling it by the user's EQ amount.
-        const auto targetSpectrum = renderedBandProfile(referenceAudio, referenceSampleRate, sharedBandwidth, shouldCancel);
+        const auto targetSpectrum = co_await renderedBandProfile(referenceAudio, referenceSampleRate, sharedBandwidth, shouldCancel);
         BandProfile outputSpectrum {}, residual {};
-        const float inputContrast = contrastDb(sourceAudio, sourceSampleRate, shouldCancel);
+        const float inputContrast = co_await contrastDb(sourceAudio, sourceSampleRate, shouldCancel);
         float measuredContrast = 0;
-        const auto record = [&](const juce::AudioBuffer<float>& output)
+        const auto record = [&](const juce::AudioBuffer<float>& output) -> Steps<void>
         {
-            measuredContrast = contrastDb(output, sourceSampleRate, shouldCancel);
-            outputSpectrum = renderedBandProfile(output, sourceSampleRate, sharedBandwidth, shouldCancel);
+            measuredContrast = co_await contrastDb(output, sourceSampleRate, shouldCancel);
+            outputSpectrum = co_await renderedBandProfile(output, sourceSampleRate, sharedBandwidth, shouldCancel);
         };
         auto best = params;
-        calibrateLoudness(best, sourceAudio, sourceSampleRate, target, budget, shouldCancel, rack, record);
+        co_await calibrateLoudness(best, sourceAudio, sourceSampleRate, target, budget, shouldCancel, rack, record);
         if (!best.previewLufs)
-            return best;
+            co_return best;
         BandProfile feedbackWeights {};
         const float referencePeak = *std::max_element(targetSpectrum.begin(), targetSpectrum.end());
         const float outputPeak = *std::max_element(outputSpectrum.begin(), outputSpectrum.end());
@@ -3214,7 +3231,7 @@ namespace oxygen
             for (size_t i = 0; i < correction.size(); ++i)
                 refined.eqBandGains[i] = juce::jlimit(-4.2f, 4.2f, best.eqBandGains[i]
                                                 + juce::jlimit(-2.5f, 2.5f, correction[i] * 0.75f));
-            calibrateLoudness(refined, sourceAudio, sourceSampleRate, target, budget, shouldCancel, rack, record);
+            co_await calibrateLoudness(refined, sourceAudio, sourceSampleRate, target, budget, shouldCancel, rack, record);
             if (!refined.previewLufs)
                 break;
             const float error = centredSpectralError(targetSpectrum, outputSpectrum, feedbackWeights, residual);
@@ -3228,10 +3245,10 @@ namespace oxygen
         const float loss = inputContrast - bestContrast;
         const float protectedAmount = loss > 0.65f ? amount * juce::jlimit(0.35f, 1.0f, 0.65f / loss) : amount;
         if (juce::exactlyEqual(protectedAmount, 1.0f))
-            return best;
+            co_return best;
         for (size_t i = 0; i < params.eqBandGains.size(); ++i)
             params.eqBandGains[i] = protectedAmount * best.eqBandGains[i];
-        calibrateLoudness(params, sourceAudio, sourceSampleRate, target, budget, shouldCancel, rack);
-        return params;
+        co_await calibrateLoudness(params, sourceAudio, sourceSampleRate, target, budget, shouldCancel, rack);
+        co_return params;
     }
 }

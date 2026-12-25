@@ -1,5 +1,6 @@
 #pragma once
 
+#include "AnalysisSteps.h"
 #include <JuceHeader.h>
 #include <array>
 #include <memory>
@@ -160,6 +161,14 @@ namespace oxygen
                                            float eqAmount = 1.0f, float smoothingOctaves = 0.0f,
                                            std::shared_ptr<const AssistantRackState> rack = {},
                                            float intensity = 1.0f);
+
+        // The same two, to be run in parts. The arguments must live as long as they do.
+        Steps<MasteringParameters> predictSteps(const juce::AudioBuffer<float>&, double sampleRate, const AssistantContext&,
+                                                const CancellationCheck&, std::shared_ptr<const AssistantRackState> rack);
+        Steps<MasteringParameters> matchReferenceSteps(const juce::AudioBuffer<float>& source, double sourceSampleRate,
+                                                       const juce::AudioBuffer<float>& reference, double referenceSampleRate,
+                                                       const CancellationCheck&, float eqAmount, float smoothingOctaves,
+                                                       std::shared_ptr<const AssistantRackState> rack, float intensity);
 
         bool isModelLoaded() const { return modelLoaded; }
 

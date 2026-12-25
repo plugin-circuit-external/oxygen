@@ -1,6 +1,7 @@
 #pragma once
 
 #include <JuceHeader.h>
+#include "../AI/AnalysisSteps.h"
 #include <array>
 #include <cmath>
 
@@ -10,7 +11,7 @@ namespace oxygen::dsp
     // the same four phases. Derive the FIR response once from its public impulse
     // response, then process adjacent output samples in vectors on the worker.
     template <class CheckCancellation>
-    float reconstructedPeak4x(const juce::AudioBuffer<float>& audio, int channels, int samples,
+    oxygen::Steps<float> reconstructedPeak4xSteps(const juce::AudioBuffer<float>& audio, int channels, int samples,
                               CheckCancellation check)
     {
         constexpr int phases = 4;
@@ -38,7 +39,7 @@ namespace oxygen::dsp
             peak = std::max(peak, audio.getMagnitude(ch, 0, samples));
             for (int start = 0; start < samples + taps - 1; start += chunk)
             {
-                check();
+                co_await check();
                 const int count = std::min(chunk, samples + taps - 1 - start);
                 const int first = start - (taps - 1);
                 const int end = start + count;
@@ -65,6 +66,13 @@ namespace oxygen::dsp
                 }
             }
         }
-        return peak;
+        co_return peak;
+    }
+
+    template <class CheckCancellation>
+    float reconstructedPeak4x(const juce::AudioBuffer<float>& audio, int channels, int samples,
+                              CheckCancellation check)
+    {
+        return reconstructedPeak4xSteps(audio, channels, samples, [&] { check(); return std::suspend_never {}; }).finish();
     }
 }
