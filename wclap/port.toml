@@ -8,3 +8,9 @@ homepage = "https://github.com/Wamphyre/oXygen"
 repository = "https://github.com/Wamphyre/oXygen"
 commit = "88f8cea25c77a38ade6e34e2d42fc0ee11925e71"
 changes = "Built for WebAssembly, with the editor as a separate web module."
+
+[[component]]
+name = "libebur128"
+license = "MIT"
+url = "https://github.com/jiixyj/libebur128"
+notice = ["wclap/licenses/libebur128.txt"]

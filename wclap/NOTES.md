@@ -20,6 +20,10 @@ The sound's code is as it was.
 The original never used a machine learning model: the class for one is an empty stub, and the suggestions come from fixed rules and
 trial renders of the rack. The analysis runs in the editor, on the audio the module has sent since the listening began.
 
+## A source the original doesn't name
+The K-weighting filters in `Source/DSP/ProgramLoudness.h` match `ebur128_init_filter` of libebur128 (MIT) in constants, intermediate
+values and the order of the expressions. The original doesn't mention it. `port.toml` names it, so its notice is in the bundle.
+
 ## What is different, or doesn't work
 - The assistant's analysis takes longer than natively, because it shares the editor's thread: for a full minute about 5 seconds, with a
   reference about 15 (natively about 3). The editor goes on meanwhile and Cancel works.
